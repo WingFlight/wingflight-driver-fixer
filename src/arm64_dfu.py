@@ -242,6 +242,7 @@ class WindowsBackend:
                 return {
                     "InfPath": _query(winreg, key, "InfPath"),
                     "InfSection": _query(winreg, key, "InfSection"),
+                    "InfSectionExt": _query(winreg, key, "InfSectionExt"),
                     "ProviderName": _query(winreg, key, "ProviderName"),
                 }
         except OSError:
@@ -251,7 +252,9 @@ class WindowsBackend:
     def _is_inbox_winusb(info, require_section=True):
         if not info or str(info.get("InfPath") or "").lower() != INBOX_WINUSB_INF:
             return False
-        if require_section and not str(info.get("InfSection") or "").upper().startswith(INBOX_WINUSB_SECTION):
+        # Windows may split the decorated section: InfSection=WINUSB, InfSectionExt=.NTArm64.
+        section = (str(info.get("InfSection") or "") + str(info.get("InfSectionExt") or "")).upper()
+        if require_section and not (section.startswith(INBOX_WINUSB_SECTION) or section == "WINUSB"):
             return False
         return str(info.get("ProviderName") or "").lower() in ("", "microsoft")
 
@@ -557,8 +560,10 @@ def bind_device_to_inbox_winusb(backend, instance_id, dfu_key, log=lambda _m: No
                         f"Could not bind {instance_id} to the inbox WinUSB driver ({detail}), and no "
                         "existing inbox winusb.inf driver key was found to fall back to.")
                 log(f"  Falling back to inbox WinUSB driver key {driver_key}.")
-                backend.write_device_value(instance_id, "Service", WINUSB_SERVICE, "sz")
+                # Driver first: if the second write fails, Service is still not
+                # WINUSB, so a retry redoes the binding instead of assuming it.
                 backend.write_device_value(instance_id, "Driver", driver_key, "sz")
+                backend.write_device_value(instance_id, "Service", WINUSB_SERVICE, "sz")
                 backend.write_device_value(instance_id, "ClassGUID", USB_DEVICE_CLASS_GUID, "sz")
 
         values = backend.read_device_values(instance_id)
@@ -569,11 +574,22 @@ def bind_device_to_inbox_winusb(backend, instance_id, dfu_key, log=lambda _m: No
         if _ensure_interface_guid(backend, instance_id, guid, log):
             changed = True
 
+        present, status = backend.device_status(instance_id)
+        if not changed and present and status and status.upper() != "OK":
+            # e.g. an earlier run wrote the binding but the restart failed.
+            log(f"  Device status is '{status}'; restarting it to load the WinUSB binding.")
+            changed = True
+
         if changed:
             ok, output = backend.restart_device(instance_id)
             log(f"  pnputil /restart-device: {'ok' if ok else 'failed'}{(' - ' + output) if output else ''}")
+            if not ok:
+                return False, (f"{instance_id} was configured for WinUSB, but pnputil /restart-device failed"
+                               f"{(' (' + output + ')') if output else ''}. Unplug and replug the board, "
+                               "then run Fix Driver again.")
             if settle_seconds:
                 sleep(settle_seconds)
+            present, status = backend.device_status(instance_id)
 
         if not device_uses_winusb(backend, instance_id):
             values = backend.read_device_values(instance_id)
@@ -583,7 +599,9 @@ def bind_device_to_inbox_winusb(backend, instance_id, dfu_key, log=lambda _m: No
         if not any(_norm_guid(g) == _norm_guid(guid) for g in guids):
             return False, f"{instance_id} is using WinUSB but the DFU interface GUID {guid} is not registered."
 
-        present, status = backend.device_status(instance_id)
+        if present is False:
+            return False, (f"{instance_id} is configured for WinUSB but is no longer connected. Plug the "
+                           "board back in (in DFU mode) and run Fix Driver again.")
         if present and status and status.upper() != "OK":
             return False, f"{instance_id} is bound to WinUSB but Windows reports device status '{status}'."
         driver = backend.read_device_values(instance_id).get("Driver")

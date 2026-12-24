@@ -341,3 +341,34 @@ def test_arm64_path_with_no_device(monkeypatch):
     ok, msg = gui.install_driver_for_target(GD32, arm64=True)
     assert not ok
     assert "GD32/AT32 DFU device is currently connected" in msg
+
+
+def test_restart_failure_is_reported_as_failure():
+    b = FakeBackend(devices={STM32_ID: dict(DRIVERLESS)}, restart_ok=False)
+    ok, msg, _logs = bind(b)
+    assert not ok
+    assert "restart-device failed" in msg
+    assert "Unplug and replug" in msg
+
+
+def test_bound_device_with_error_status_is_restarted():
+    b = FakeBackend(devices={STM32_ID: dict(BOUND)}, guids={STM32_ID: [STM32_GUID]}, status=(True, "Error"))
+    ok, msg, _logs = bind(b)
+    assert not ok  # still Error after restart -> not reported as success
+    assert ("restart", STM32_ID) in b.calls
+    assert "setupapi" not in b.names()
+
+
+def test_absent_device_is_not_reported_as_success():
+    b = FakeBackend(devices={STM32_ID: dict(BOUND)}, guids={STM32_ID: [STM32_GUID]}, status=(False, "Unknown"))
+    ok, msg, _logs = bind(b)
+    assert not ok
+    assert "no longer connected" in msg
+
+
+def test_fallback_writes_driver_before_service():
+    b = FakeBackend(devices={STM32_ID: dict(DRIVERLESS)}, setupapi_result=(False, "failed"))
+    ok, msg, _logs = bind(b)
+    assert ok, msg
+    writes = [c[2] for c in b.calls if c[0] == "write"]
+    assert writes.index("Driver") < writes.index("Service")
