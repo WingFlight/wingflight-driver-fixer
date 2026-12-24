@@ -35,6 +35,8 @@ except ImportError:
     print("Error: pyserial is required. Install with: pip install pyserial")
     sys.exit(1)
 
+import arm64_dfu  # local module, lives next to this script
+
 
 def _get_resource_dir():
     # PyInstaller --onefile unpacks bundled --add-data files to a temp
@@ -268,6 +270,30 @@ def scan_identified_devices():
     return identified
 
 
+def _noop_log(_message):
+    pass
+
+
+_install_log = _noop_log  # set to the GUI's log while a fix runs
+
+
+def install_driver_for_target(dfu_key, arm64=None):
+    """Install the DFU driver for ``dfu_key``. Returns (ok, message).
+
+    Windows x64/x86: unchanged - pnputil /add-driver of the bundled package.
+    Windows on ARM64: the bundled packages can't be installed (only
+    Microsoft-signed driver packages load there), so bind the connected DFU
+    device(s) to Windows' inbox, Microsoft-signed WinUSB driver instead.
+    """
+    if arm64 is None:
+        arm64 = arm64_dfu.is_windows_arm64()
+    if not arm64:
+        return install_driver(DRIVER_PACKAGES[dfu_key]["inf"])
+    instances = [instance_id for key, instance_id, _friendly, _ok in scan_dfu_devices() if key == dfu_key]
+    return arm64_dfu.install_inbox_winusb_for_dfu(
+        arm64_dfu.WindowsBackend(_run_hidden), dfu_key, instances, log=_install_log)
+
+
 def install_driver(inf_path):
     """Run pnputil /add-driver for the given INF. Returns (ok, message).
 
@@ -494,6 +520,10 @@ class DriverFixerApp:
                 if not devices:
                     self.log("No flight controller found. Plug it in (in normal mode or already in DFU) "
                              "and click Fix Driver again.")
+                    if arm64_dfu.is_windows_arm64():
+                        self.log("Windows on ARM64: the driver is bound to each connected DFU device "
+                                 "individually, so the board must be plugged in (in DFU mode) while "
+                                 "Fix Driver runs.")
                 else:
                     self.log("Multiple flight controllers found — select the one to fix in the list above, "
                              "then click Fix Driver again.")
@@ -531,18 +561,32 @@ class DriverFixerApp:
                 self.log("Steps 1-2/3: Device is already in DFU mode — no reboot needed.")
 
             package = DRIVER_PACKAGES[dfu_key]
-            self.log(f"Step 3/3: Installing {package['label']} driver...")
-            ok, message = install_driver(package["inf"])
+            arm64 = arm64_dfu.is_windows_arm64()
+            if arm64:
+                self.log("Step 3/3: Windows on ARM64 detected - binding the connected DFU device to "
+                         "Windows' built-in Microsoft-signed WinUSB driver...")
+            else:
+                self.log(f"Step 3/3: Installing {package['label']} driver...")
+            global _install_log
+            _install_log = self.log
+            try:
+                ok, message = install_driver_for_target(dfu_key, arm64)
+            finally:
+                _install_log = _noop_log
 
             if ok:
                 self.log(f"✓ Driver install: {message}")
                 self.log("✓ Done. The device should now be visible to the configurator.")
-                self.root.after(0, lambda: messagebox.showinfo(
-                    "Driver Installed", f"{package['label']} driver installed successfully."))
+                done_text = (f"{arm64_dfu.DFU_LABELS.get(dfu_key, 'DFU')} device bound to the Windows "
+                             "built-in WinUSB driver successfully." if arm64
+                             else f"{package['label']} driver installed successfully.")
+                self.root.after(0, lambda: messagebox.showinfo("Driver Installed", done_text))
             else:
                 self.log(f"✗ Driver install failed: {message}")
                 hint = ""
-                if dfu_key == GD32_DFU:
+                if arm64:
+                    hint = "\\n\\n" + arm64_dfu.ARM64_MANUAL_FALLBACK
+                elif dfu_key == GD32_DFU:
                     hint = ("\n\nThis driver is unsigned; Windows may be blocking it due to "
                             f"driver-signature enforcement. As a manual fallback, try Zadig: {ZADIG_URL}")
                 self.root.after(0, lambda: messagebox.showerror(
